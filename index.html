@@ -1,0 +1,1457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ISL to English Translator</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Lucide Icons (for aesthetic icons) -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Configure Tailwind for Dark Mode and Custom Colors -->
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        'emerald': {
+                            50: '#f0fdf4',
+                            100: '#dcfce7',
+                            200: '#bbf7d0',
+                            300: '#86efac',
+                            400: '#4ade80',
+                            500: '#10b981', /* Primary Green */
+                            600: '#059669',
+                            700: '#047857',
+                            800: '#065f46',
+                            900: '#064e3b',
+                            950: '#022c22',
+                        },
+                        'indigo': {
+                            600: '#4f46e5',
+                            700: '#4338ca',
+                        }
+                    },
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    }
+                }
+            }
+        }
+    </script>
+    <!-- Load Firebase Modules -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, addDoc, getDocs } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        setLogLevel('Debug');
+
+        // Global variables provided by the environment (MUST be used)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-isl-translator-app';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth;
+        let translationInterval;
+        let state = {
+            userId: null,
+            isAuthReady: false,
+            isCameraOn: false,
+            isFullScreen: false,
+            translatedText: "",
+            isTyping: false,
+            savedHistory: [],
+            settings: {
+                fontSize: 'md', // sm, md, lg
+                theme: 'light', // light, dark
+                voice: 'default-female', // default-male, default-female
+                speed: 1.0, // 0.5 to 2.0
+                outputLanguage: 'English' // Only English supported in simulation
+            },
+            currentPage: 'home', // 'home', 'translate', 'signOfTheDay', 'signGame'
+            showOnboarding: true,
+            onboardingStep: 1, 
+            showSettingsModal: false,
+            showHistoryModal: false,
+            rephraseLoading: false,
+            scenarioLoading: false,
+            scenarios: [], // Stores generated scenarios for Sign of the Day
+        };
+
+        const elements = {}; // Object to hold DOM element references
+        
+        // Gemini API Configuration
+        const GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
+        const API_KEY = ""; // Provided by environment
+
+        // --- GEMINI API CALL UTILITIES ---
+
+        async function fetchWithExponentialBackoff(apiUrl, payload, maxRetries = 5, delay = 1000) {
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (response.ok) {
+                        return await response.json();
+                    } else if (response.status === 429 && i < maxRetries - 1) {
+                        console.warn(`Rate limit hit. Retrying in ${delay / 1000}s...`);
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        delay *= 2; // Exponential backoff
+                    } else {
+                        throw new Error(`API request failed with status: ${response.status}`);
+                    }
+                } catch (error) {
+                    console.error("Fetch error:", error);
+                    if (i === maxRetries - 1) throw error;
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    delay *= 2;
+                }
+            }
+        }
+
+
+        // --- FIREBASE INITIALIZATION & AUTHENTICATION ---
+        async function initializeFirebase() {
+            if (firebaseConfig) {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                console.log("Firebase Initialized.");
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        state.userId = user.uid;
+                        console.log("User authenticated:", user.uid);
+                        // Load settings and history ONLY if authentication succeeded
+                        await loadUserSettings();
+                        await loadHistory();
+                    } else {
+                        state.userId = crypto.randomUUID(); // Use a temp ID if anonymous sign-in fails
+                        console.log("Anonymous sign-in fallback or failure, using temporary fallback ID.");
+                    }
+
+                    state.isAuthReady = true;
+                    // Check onboarding status
+                    if (localStorage.getItem('isl_onboarding_shown') !== 'true') {
+                        state.showOnboarding = true;
+                        state.onboardingStep = 1; // Ensure it starts at the first step
+                    } else {
+                         state.showOnboarding = false;
+                    }
+                    renderApp(); // Initial render after auth
+                });
+
+                try {
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                } catch (error) {
+                    console.error("Firebase Auth Error:", error);
+                    alertMessage('error', 'Authentication failed. Functionality may be limited.');
+                }
+            } else {
+                console.error("Firebase config is missing.");
+                alertMessage('error', 'Persistence features disabled.');
+            }
+        }
+
+        // --- FIRESTORE PATHS ---
+        function getFirestorePaths(collectionName, docId = null) {
+            const userId = auth.currentUser?.uid || state.userId;
+            const userPath = `artifacts/${appId}/users/${userId}`;
+            const collectionPath = `${userPath}/${collectionName}`;
+            return docId ? `${collectionPath}/${docId}` : collectionPath;
+        }
+
+        // --- FIRESTORE OPERATIONS ---
+        async function loadUserSettings() {
+            if (!db || !auth.currentUser) return; 
+            const docRef = doc(db, getFirestorePaths('user_settings', 'main'));
+            try {
+                const docSnap = await getDoc(docRef);
+                if (docSnap.exists()) {
+                    state.settings = { ...state.settings, ...docSnap.data() };
+                    document.documentElement.className = state.settings.theme === 'dark' ? 'dark bg-gray-900' : 'light bg-gray-50';
+                }
+            } catch (e) {
+                console.error("Error loading settings:", e);
+            }
+        }
+
+        async function saveUserSettings() {
+            if (!db || !auth.currentUser) {
+                alertMessage('error', 'Authentication required to save settings.');
+                return;
+            }
+            const docRef = doc(db, getFirestorePaths('user_settings', 'main'));
+            try {
+                await setDoc(docRef, state.settings, { merge: true });
+            } catch (e) {
+                console.error("Error saving settings:", e);
+                alertMessage('error', 'Could not save settings.');
+            }
+        }
+
+        async function saveTranslation() {
+            if (!db || !auth.currentUser) {
+                alertMessage('error', 'Authentication required to save translations.');
+                return;
+            }
+            if (state.translatedText.trim() === "") {
+                alertMessage('warning', 'Nothing to save!');
+                return;
+            }
+
+            const collectionRef = collection(db, getFirestorePaths('translations'));
+            const newTranslation = {
+                text: state.translatedText.trim(),
+                timestamp: Date.now(),
+                date: new Date().toLocaleString()
+            };
+
+            try {
+                await addDoc(collectionRef, newTranslation);
+                state.translatedText = ""; // Clear text after saving
+                alertMessage('success', 'Translation saved to history!');
+                renderApp();
+            } catch (e) {
+                console.error("Error saving translation:", e);
+                alertMessage('error', 'Could not save translation history.');
+            }
+        }
+
+        async function deleteTranslation(id) {
+            if (!db || !auth.currentUser || !id) {
+                 alertMessage('error', 'Authentication required to delete history.');
+                 return;
+            }
+            const docRef = doc(db, getFirestorePaths('translations', id));
+            try {
+                await deleteDoc(docRef);
+                alertMessage('success', 'History item deleted.');
+                // loadHistory will update state via onSnapshot
+            } catch (e) {
+                console.error("Error deleting document:", e);
+                alertMessage('error', 'Could not delete history item.');
+            }
+        }
+
+        function loadHistory() {
+            if (!db || !auth.currentUser) return;
+            const q = collection(db, getFirestorePaths('translations'));
+
+            // Real-time listener
+            onSnapshot(q, (snapshot) => {
+                const history = [];
+                snapshot.forEach((doc) => {
+                    history.push({ id: doc.id, ...doc.data() });
+                });
+                state.savedHistory = history.sort((a, b) => b.timestamp - a.timestamp);
+                renderHistoryModal();
+            }, (error) => {
+                console.error("Error listening to history:", error);
+                alertMessage('error', 'Failed to load real-time history.');
+            });
+        }
+
+
+        // --- UTILITY FUNCTIONS ---
+        function alertMessage(type, message) {
+            const colors = {
+                success: 'bg-emerald-500',
+                error: 'bg-red-500',
+                warning: 'bg-amber-500',
+                info: 'bg-indigo-500',
+            };
+            const alertBox = elements.alertBox;
+            alertBox.textContent = message;
+            alertBox.className = `p-3 text-white rounded-lg shadow-xl mb-4 transition-opacity duration-300 ${colors[type]}`;
+            alertBox.style.opacity = '1';
+            setTimeout(() => {
+                alertBox.style.opacity = '0';
+            }, 3000);
+        }
+        
+        // --- AUTH PLACEHOLDER HANDLERS ---
+        function handleSignIn() {
+            alertMessage('info', 'Sign In feature is under development. Using Anonymous login for now!');
+        }
+
+        function handleSignUp() {
+            alertMessage('success', 'Sign Up feature is under development. Starting anonymous session.');
+            // In a real app, this would trigger Firebase createUserWithEmailAndPassword
+        }
+
+
+        function navigate(page) {
+            state.currentPage = page;
+            state.isCameraOn = false; // Stop camera when navigating away
+            stopCamera(); // Ensure stream is closed
+            // Clear scenario state when leaving relevant page
+            if (page !== 'signOfTheDay') {
+                state.scenarios = [];
+                state.scenarioLoading = false;
+            }
+
+            renderApp();
+            
+            // Re-run onboarding check on the translate page
+            if (page === 'translate' && localStorage.getItem('isl_onboarding_shown') !== 'true') {
+                 // Check if it's the first visit
+                 if (localStorage.getItem('isl_onboarding_shown') !== 'true') {
+                    state.showOnboarding = true;
+                    state.onboardingStep = 1;
+                    renderApp();
+                 }
+            }
+        }
+        
+        // --- CAMERA AND DISPLAY LOGIC ---
+        function startCamera() {
+            if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+                navigator.mediaDevices.getUserMedia({ video: true })
+                    .then(stream => {
+                        elements.videoFeed.srcObject = stream;
+                        elements.videoFeed.play();
+                        state.isCameraOn = true;
+                        // Hide placeholder and show video
+                        elements.cameraPlaceholder.classList.add('hidden');
+                        elements.videoFeed.classList.remove('hidden');
+                        elements.camInstructions.classList.remove('hidden');
+
+                        simulateTranslationFlow();
+                        renderApp();
+                    })
+                    .catch(err => {
+                        console.error("Error accessing camera:", err);
+                        alertMessage('error', 'Cannot access camera. Check permissions.');
+                        state.isCameraOn = false;
+                        renderApp();
+                    });
+            } else {
+                alertMessage('error', 'Camera not supported in this browser.');
+                state.isCameraOn = false;
+                renderApp();
+            }
+        }
+
+        function stopCamera() {
+            // Check if elements.videoFeed is defined and has an active stream
+            if (elements.videoFeed && elements.videoFeed.srcObject) {
+                elements.videoFeed.srcObject.getTracks().forEach(track => track.stop());
+                elements.videoFeed.srcObject = null;
+                state.isCameraOn = false;
+                state.isFullScreen = false;
+                
+                // Show placeholder and hide video
+                if(elements.cameraPlaceholder) elements.cameraPlaceholder.classList.remove('hidden');
+                if(elements.videoFeed) elements.videoFeed.classList.add('hidden');
+                if(elements.camInstructions) elements.camInstructions.classList.add('hidden');
+
+                renderApp();
+            }
+            if (translationInterval) clearInterval(translationInterval);
+        }
+
+        function toggleFullscreen() {
+            if (!state.isCameraOn) return;
+            state.isFullScreen = !state.isFullScreen;
+            renderApp();
+        }
+
+        // --- SIMULATION LOGIC (REPLACES ML MODEL) ---
+        const sampleTexts = [
+            "Hello, my name is Alex and I am learning Indian Sign Language.",
+            "I want to know how the weather will be tomorrow.",
+            "Can you tell me the nearest bus stop location?",
+            "Thank you for your help, I appreciate your time and effort.",
+            "What time does the next train arrive at the station?"
+        ];
+
+        function simulateTranslationFlow() {
+            if (translationInterval) clearInterval(translationInterval);
+
+            translationInterval = setInterval(() => {
+                if (!state.isCameraOn) {
+                    clearInterval(translationInterval);
+                    return;
+                }
+
+                // 1. Start Typing Indicator
+                state.isTyping = true;
+                renderApp();
+
+                // 2. Simulate Delay (ML Processing)
+                setTimeout(() => {
+                    state.isTyping = false;
+
+                    // 3. Simulate Result
+                    const outcome = Math.random();
+                    if (outcome < 0.15) { // 15% chance of error
+                        state.translatedText += " *sign not recognized* ";
+                        alertMessage('warning', 'Sign not recognized. Try adjusting your lighting or steadying your hands.');
+                    } else if (outcome < 0.6) { // 45% chance of good word
+                        const words = sampleTexts[Math.floor(Math.random() * sampleTexts.length)].split(' ');
+                        const newWord = words[Math.floor(Math.random() * words.length)];
+                        state.translatedText += newWord + " ";
+                    } else { // 40% chance of completing sentence (clearing input for new sentence)
+                        state.translatedText += sampleTexts[Math.floor(Math.random() * sampleTexts.length)] + " ";
+                    }
+
+                    renderApp();
+                    // Auto-scroll translation text
+                    if(elements.translationOutput) elements.translationOutput.scrollTop = elements.translationOutput.scrollHeight;
+                }, 1500 + Math.random() * 1000); // 1.5s to 2.5s delay
+            }, 3000 + Math.random() * 2000); // New sign every 3s to 5s
+        }
+
+        // --- LLM INTEGRATION: REPHRASE ---
+
+        async function rephraseTranslation() {
+            if (state.translatedText.trim().length < 10) {
+                alertMessage('warning', 'Please sign a longer phrase before rephrasing.');
+                return;
+            }
+
+            state.rephraseLoading = true;
+            renderApp();
+
+            const prompt = `The following text is a fragmented or raw output from a sign language translator: "${state.translatedText}". Please rephrase this into a single, grammatically correct, polite, and fluent English sentence. Only provide the final, polished sentence.`;
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${API_KEY}`;
+            
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                systemInstruction: { parts: [{ text: "You are a language fluency specialist. Your only job is to turn raw, fragmented text into polished, fluent English sentences." }] },
+            };
+
+            try {
+                const result = await fetchWithExponentialBackoff(apiUrl, payload);
+                const rephrasedText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                
+                if (rephrasedText) {
+                    state.translatedText = rephrasedText.trim();
+                    alertMessage('success', 'Text rephrased for clarity!');
+                } else {
+                    alertMessage('error', 'LLM failed to generate a rephrased sentence.');
+                }
+            } catch (error) {
+                alertMessage('error', 'Rephrasing failed due to API or network error.');
+            } finally {
+                state.rephraseLoading = false;
+                renderApp();
+            }
+        }
+
+        // --- LLM INTEGRATION: SCENARIO GENERATION ---
+        
+        async function generateScenarios(word) {
+            state.scenarios = [];
+            state.scenarioLoading = true;
+            renderApp();
+            
+            const prompt = `Generate two short, distinct conversational scenarios (each 1-2 lines long) where the English word "${word}" would naturally appear in conversation. Format the output as a JSON array of objects.`;
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${API_KEY}`;
+            
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: "ARRAY",
+                        items: {
+                            type: "OBJECT",
+                            properties: {
+                                "scenario": { "type": "STRING", "description": "The short, contextual conversational scenario." }
+                            },
+                            "propertyOrdering": ["scenario"]
+                        }
+                    }
+                }
+            };
+
+            try {
+                const result = await fetchWithExponentialBackoff(apiUrl, payload);
+                const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (jsonText) {
+                    const parsed = JSON.parse(jsonText);
+                    if (Array.isArray(parsed) && parsed.length > 0) {
+                        state.scenarios = parsed.map(item => item.scenario);
+                        alertMessage('success', 'Practice scenarios generated!');
+                    } else {
+                        throw new Error("Invalid JSON structure returned.");
+                    }
+                } else {
+                    alertMessage('error', 'LLM failed to generate scenarios.');
+                }
+            } catch (error) {
+                alertMessage('error', 'Scenario generation failed due to API or network error.');
+            } finally {
+                state.scenarioLoading = false;
+                renderApp();
+            }
+        }
+
+
+        // --- TEXT-TO-SPEECH (TTS) LOGIC ---
+        function speakText() {
+            if (!('speechSynthesis' in window) || state.translatedText.trim() === "") {
+                alertMessage('error', 'Text-to-Speech not supported or no text to speak.');
+                return;
+            }
+
+            const utterance = new SpeechSynthesisUtterance(state.translatedText);
+            utterance.rate = state.settings.speed;
+
+            // Wait for voices to load if necessary
+            const loadAndSpeak = () => {
+                const voices = window.speechSynthesis.getVoices();
+                // Simple voice preference based on settings (these are generic defaults)
+                const preferredVoiceName = state.settings.voice === 'default-male' ? 'Google US English' : 'Google UK English Female'; 
+
+                let selectedVoice = voices.find(voice => voice.name.includes(preferredVoiceName));
+                if (!selectedVoice) {
+                    selectedVoice = voices.find(voice => voice.default);
+                }
+
+                if (selectedVoice) {
+                    utterance.voice = selectedVoice;
+                } else {
+                    console.warn("Preferred voice not found, using default.");
+                }
+
+                window.speechSynthesis.speak(utterance);
+            };
+
+            if (window.speechSynthesis.getVoices().length === 0) {
+                window.speechSynthesis.onvoiceschanged = loadAndSpeak;
+            } else {
+                loadAndSpeak();
+            }
+        }
+        
+        // --- ONBOARDING LOGIC ---
+
+        const onboardingSteps = [
+            {
+                title: "Camera Input (1/3)",
+                content: "This is your input area. Keep your hands and face inside the frame for best results.",
+                details: [
+                    "Focus: Hands, face, and torso.",
+                ],
+                focusElementId: 'cameraCard',
+                placement: 'right' 
+            },
+            {
+                title: "Translated Output (2/3)",
+                content: "Raw output appears here. The blinking dots mean the AI is processing. Use 'Rephrase' for fluent sentences.",
+                details: [
+                    "Dots: System is active.",
+                    "Rephrase: AI fluency check."
+                ],
+                focusElementId: 'translationOutputCard',
+                placement: 'left'
+            },
+            {
+                title: "Navigation & Tools (3/3)",
+                content: "The top bar gives you access to activities (Sign of the Day, Game) and your personal Settings/History.",
+                details: [
+                    "Customize: Theme, font size, and TTS.",
+                ] ,
+                focusElementId: 'navBar',
+                placement: 'bottom' 
+            }
+        ];
+
+        function nextOnboardingStep() {
+            if (state.onboardingStep < onboardingSteps.length) {
+                state.onboardingStep++;
+            } else {
+                // Tour finished
+                state.showOnboarding = false;
+                localStorage.setItem('isl_onboarding_shown', 'true');
+                alertMessage('success', 'Tour finished! Click START to begin translating.');
+            }
+            renderApp();
+        }
+        
+        function skipOnboarding() {
+            state.showOnboarding = false;
+            localStorage.setItem('isl_onboarding_shown', 'true');
+            alertMessage('info', 'Onboarding skipped. Ready to translate!');
+            renderApp();
+        }
+
+        // --- MODAL RENDERING ---
+
+        function renderOnboardingModal() {
+            const currentStep = onboardingSteps[state.onboardingStep - 1];
+            if (!currentStep || state.currentPage !== 'translate') {
+                document.querySelectorAll('.onboarding-focus').forEach(el => el.classList.remove('onboarding-focus'));
+                elements.onboardingContainer.innerHTML = '';
+                return;
+            }
+            
+            const totalSteps = onboardingSteps.length;
+            const isLastStep = state.onboardingStep === totalSteps;
+            const isDarkMode = state.settings.theme === 'dark';
+            const modalBg = isDarkMode ? 'bg-gray-800' : 'bg-white';
+            const arrowBg = isDarkMode ? '#1f2937' : '#fff'; // Dark mode bg-gray-800 hex
+
+            // --- 1. Calculate Positioning ---
+            let modalStyle = '';
+            let arrowClass = '';
+            const modalWidth = 320; // max-w-xs is 20rem (320px) - adjusted for smaller modal
+            const modalHeightEstimate = 180; // Estimated height for calculation - adjusted for shorter content
+            const margin = 20; // Margin between element and modal (20px)
+            
+            const focusedElement = document.getElementById(currentStep.focusElementId);
+            
+            if (focusedElement) {
+                const rect = focusedElement.getBoundingClientRect();
+                
+                // Determine placement based on hints and screen boundaries
+                if (window.innerWidth < 1024) {
+                    // Mobile Fallback: Center modal for small screens
+                    modalStyle = `top: 50%; left: 50%; transform: translate(-50%, -50%);`;
+                    arrowClass = 'no-arrow';
+                } else {
+                    let topPos = 0;
+                    let leftPos = 0;
+
+                    // Desktop positioning logic
+                    switch (currentStep.placement) {
+                        case 'right':
+                            topPos = rect.top;
+                            leftPos = rect.right + margin;
+                            arrowClass = 'arrow-left';
+                            break;
+                        case 'left':
+                            topPos = rect.top;
+                            leftPos = rect.left - modalWidth - margin;
+                            arrowClass = 'arrow-right';
+                            break;
+                        case 'bottom':
+                            topPos = rect.bottom + margin;
+                            leftPos = rect.left + rect.width / 2 - (modalWidth / 2);
+                            arrowClass = 'arrow-top';
+                            break;
+                        case 'top':
+                            topPos = rect.top - modalHeightEstimate - margin;
+                            leftPos = rect.left + rect.width / 2 - (modalWidth / 2);
+                            arrowClass = 'arrow-bottom';
+                            break;
+                    }
+
+                    // Boundary Correction: Ensure modal stays on screen
+                    const viewportWidth = window.innerWidth;
+                    const viewportHeight = window.innerHeight;
+
+                    // 1. Correct Top/Bottom boundary
+                    if (topPos < margin) {
+                        topPos = margin;
+                        arrowClass = 'no-arrow'; // Disable arrow if we have to force position
+                    } else if (topPos + modalHeightEstimate + margin > viewportHeight) {
+                        topPos = viewportHeight - modalHeightEstimate - margin;
+                        arrowClass = 'no-arrow';
+                    }
+
+                    // 2. Correct Left/Right boundary
+                    if (leftPos < margin) {
+                        leftPos = margin;
+                        arrowClass = 'no-arrow';
+                    } else if (leftPos + modalWidth + margin > viewportWidth) {
+                        leftPos = viewportWidth - modalWidth - margin;
+                        arrowClass = 'no-arrow';
+                    }
+                    
+                    modalStyle = `top: ${topPos}px; left: ${leftPos}px;`;
+                }
+            }
+
+
+            const modalContent = `
+                <!-- Backdrop/Dimmer (z-90) -->
+                <div class="fixed inset-0 bg-gray-900 bg-opacity-75 z-[90]"></div> 
+                
+                <!-- Modal Dialog (z-100) - Added transition classes -->
+                <div id="onboarding-dialog" class="fixed z-[100] p-4 pointer-events-none transition-all duration-500 ease-in-out" style="${modalStyle}"> 
+                    <div id="onboarding-modal" class="${modalBg} p-6 rounded-xl shadow-2xl max-w-xs w-full transition-all duration-300 relative pointer-events-auto ${arrowClass}"> 
+                        <h2 class="text-xl font-bold text-emerald-700 mb-3 flex items-center dark:text-emerald-400">
+                            <i data-lucide="sparkles" class="w-5 h-5 mr-2"></i> ${currentStep.title}
+                        </h2>
+                        <p class="text-gray-900 dark:text-gray-300 mb-4 text-sm">${currentStep.content}</p>
+                        ${currentStep.details ? `
+                            <ul class="list-disc list-inside space-y-1 text-sm text-gray-800 dark:text-gray-400 pl-3">
+                                ${currentStep.details.map(d => `<li>${d}</li>`).join('')}
+                            </ul>
+                        ` : ''}
+                        <div class="mt-6 flex justify-between items-center">
+                            <button id="skip-onboarding" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300">Skip Tour</button>
+                            <div class="flex items-center space-x-4">
+                                <span class="text-sm text-gray-500 dark:text-gray-400">${state.onboardingStep} of ${totalSteps}</span>
+                                <button id="next-onboarding" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-4 rounded-lg shadow-md transition duration-150 flex items-center">
+                                    ${isLastStep ? 'Finish' : 'Next'} <i data-lucide="${isLastStep ? 'check' : 'arrow-right'}" class="w-4 h-4 ml-2"></i>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            elements.onboardingContainer.innerHTML = state.showOnboarding ? modalContent : '';
+
+            // Apply focus classes to highlight the element being discussed
+            document.querySelectorAll('.onboarding-focus').forEach(el => el.classList.remove('onboarding-focus'));
+            if (state.showOnboarding) {
+                const focusedElement = document.getElementById(currentStep.focusElementId);
+                if (focusedElement) {
+                     focusedElement.classList.add('onboarding-focus');
+                }
+                
+                // Ensure icons are created after the modal HTML is inserted
+                lucide.createIcons(); 
+                document.getElementById('skip-onboarding').onclick = skipOnboarding;
+                document.getElementById('next-onboarding').onclick = nextOnboardingStep;
+                
+                // Set custom arrow background color based on theme
+                const onboardingModal = document.getElementById('onboarding-modal');
+                if (onboardingModal) {
+                    onboardingModal.style.setProperty('--arrow-bg-color', arrowBg);
+                }
+            }
+        }
+
+        function renderSettingsModal() {
+            const current = state.settings;
+            const sizeOptions = [{ value: 'sm', label: 'Small' }, { value: 'md', label: 'Medium' }, { value: 'lg', label: 'Large' }];
+            const themeOptions = [{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }];
+            const voiceOptions = [{ value: 'default-female', label: 'Female Voice' }, { value: 'default-male', label: 'Male Voice' }];
+            const isDarkMode = state.settings.theme === 'dark';
+            const modalBg = isDarkMode ? 'bg-gray-800' : 'bg-white';
+            const textClass = isDarkMode ? 'text-gray-200' : 'text-gray-900';
+            const labelClass = isDarkMode ? 'text-gray-300' : 'text-gray-700';
+            const inputClass = isDarkMode ? 'bg-gray-700 border-gray-600 text-gray-300' : 'bg-white border-gray-300 text-gray-900';
+
+
+            const settingsContent = `
+                <div class="fixed inset-0 bg-gray-900 bg-opacity-75 z-[300] flex items-center justify-center p-4">
+                    <div class="${modalBg} p-6 rounded-xl shadow-2xl max-w-xl w-full transition-all duration-300 transform scale-100 ${textClass}">
+                        <div class="flex justify-between items-center mb-4 border-b pb-2 dark:border-gray-700">
+                            <h2 class="text-xl font-bold flex items-center">
+                                <i data-lucide="settings" class="w-5 h-5 mr-2 text-emerald-600"></i> Application Settings
+                            </h2>
+                            <button id="close-settings" class="p-2 text-gray-500 hover:text-gray-900 dark:hover:text-white rounded-full hover:bg-gray-100 dark:hover:bg-gray-700 transition duration-150">
+                                <i data-lucide="x" class="w-6 h-6"></i>
+                            </button>
+                        </div>
+
+                        <div class="space-y-4">
+                            <!-- Font Size -->
+                            <div class="flex items-center justify-between">
+                                <label for="font-size" class="block text-sm font-medium ${labelClass}">Font Size</label>
+                                <select id="font-size" class="mt-1 block w-1/2 p-2 border ${inputClass} rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 text-sm">
+                                    ${sizeOptions.map(o => `<option value="${o.value}" ${current.fontSize === o.value ? 'selected' : ''}>${o.label}</option>`).join('')}
+                                </select>
+                            </div>
+
+                            <!-- Theme -->
+                            <div class="flex items-center justify-between">
+                                <label for="theme-select" class="block text-sm font-medium ${labelClass}">Color Theme</label>
+                                <select id="theme-select" class="mt-1 block w-1/2 p-2 border ${inputClass} rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 text-sm">
+                                    ${themeOptions.map(o => `<option value="${o.value}" ${current.theme === o.value ? 'selected' : ''}>${o.label}</option>`).join('')}
+                                </select>
+                            </div>
+
+                            <!-- Voice -->
+                            <div class="flex items-center justify-between">
+                                <label for="tts-voice" class="block text-sm font-medium ${labelClass}">TTS Voice</label>
+                                <select id="tts-voice" class="mt-1 block w-1/2 p-2 border ${inputClass} rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 text-sm">
+                                    ${voiceOptions.map(o => `<option value="${o.value}" ${current.voice === o.value ? 'selected' : ''}>${o.label}</option>`).join('')}
+                                </select>
+                            </div>
+
+                            <!-- Speed Slider -->
+                            <div>
+                                <label for="tts-speed" class="block text-sm font-medium ${labelClass} mb-1">
+                                    TTS Speed: <span id="speed-display">${current.speed.toFixed(1)}x</span>
+                                </label>
+                                <input type="range" id="tts-speed" min="0.5" max="2.0" step="0.1" value="${current.speed}" class="w-full h-2 bg-gray-200 dark:bg-gray-600 rounded-lg appearance-none cursor-pointer range-lg">
+                            </div>
+
+                            <!-- Output Language (Simulation) -->
+                            <div class="flex items-center justify-between">
+                                <label for="output-lang" class="block text-sm font-medium ${labelClass}">Output Language</label>
+                                <select id="output-lang" class="mt-1 block w-1/2 p-2 border ${inputClass} rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 text-sm">
+                                    <option value="English" selected>English</option>
+                                    <option value="Hindi" disabled>Hindi (Coming Soon)</option>
+                                </select>
+                            </div>
+
+                        </div>
+                    </div>
+                </div>
+            `;
+            elements.settingsContainer.innerHTML = state.showSettingsModal ? settingsContent : '';
+
+            if (state.showSettingsModal) {
+                lucide.createIcons();
+                document.getElementById('close-settings').onclick = () => {
+                    state.showSettingsModal = false;
+                    renderApp();
+                    saveUserSettings();
+                };
+
+                const updateSetting = (key, value) => {
+                    state.settings[key] = value;
+                    // Apply theme immediately
+                    if (key === 'theme') {
+                         document.documentElement.className = value === 'dark' ? 'dark bg-gray-900' : 'light bg-gray-50';
+                    }
+                    renderApp();
+                };
+
+                document.getElementById('font-size').onchange = (e) => updateSetting('fontSize', e.target.value);
+                document.getElementById('theme-select').onchange = (e) => updateSetting('theme', e.target.value);
+                document.getElementById('tts-voice').onchange = (e) => updateSetting('voice', e.target.value);
+                document.getElementById('output-lang').onchange = (e) => updateSetting('outputLanguage', e.target.value);
+                document.getElementById('tts-speed').oninput = (e) => {
+                    const value = parseFloat(e.target.value);
+                    document.getElementById('speed-display').textContent = value.toFixed(1) + 'x';
+                    updateSetting('speed', value);
+                };
+            }
+        }
+
+        function renderHistoryModal() {
+            const isDarkMode = state.settings.theme === 'dark';
+            const modalBg = isDarkMode ? 'bg-gray-800' : 'bg-white';
+            const textClass = isDarkMode ? 'text-gray-200' : 'text-gray-900';
+            const itemBg = isDarkMode ? 'bg-gray-700' : 'bg-gray-100';
+            const itemText = isDarkMode ? 'text-gray-300' : 'text-gray-900';
+
+
+            const historyContent = `
+                <div class="fixed inset-0 bg-gray-900 bg-opacity-75 z-[300] flex items-center justify-center p-4">
+                    <div class="${modalBg} p-6 rounded-xl shadow-2xl max-w-2xl w-full h-[80vh] flex flex-col transition-all duration-300 ${textClass}">
+                        <div class="flex justify-between items-center mb-4 border-b pb-2 dark:border-gray-700">
+                            <h2 class="text-xl font-bold flex items-center">
+                                <i data-lucide="book-open-text" class="w-5 h-5 mr-2 text-emerald-600"></i> Translation History
+                            </h2>
+                            <button id="close-history" class="p-2 text-gray-500 hover:text-gray-900 dark:hover:text-white rounded-full hover:bg-gray-100 dark:hover:bg-gray-700 transition duration-150">
+                                <i data-lucide="x" class="w-6 h-6"></i>
+                            </button>
+                        </div>
+                        <div class="flex-grow overflow-y-auto space-y-3 pr-2">
+                            ${state.savedHistory.length === 0 ? '<p class="text-gray-500 text-center mt-8">No saved translations yet. Use the "Save" button on the Translate page!</p>' : ''}
+                            ${state.savedHistory.map(item => `
+                                <div class="p-3 ${itemBg} rounded-lg shadow-sm flex justify-between items-start">
+                                    <div class="text-sm">
+                                        <p class="font-medium ${itemText}">${item.text}</p>
+                                        <p class="text-xs text-gray-500 mt-1">Saved on: ${item.date}</p>
+                                    </div>
+                                    <button data-id="${item.id}" class="delete-history-btn p-1 ml-4 text-red-500 hover:text-red-700 transition duration-150" title="Delete entry">
+                                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                    </button>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                </div>
+            `;
+            elements.historyContainer.innerHTML = state.showHistoryModal ? historyContent : '';
+
+            if (state.showHistoryModal) {
+                lucide.createIcons();
+                document.getElementById('close-history').onclick = () => {
+                    state.showHistoryModal = false;
+                    renderApp();
+                };
+                document.querySelectorAll('.delete-history-btn').forEach(button => {
+                    button.onclick = (e) => deleteTranslation(e.currentTarget.dataset.id);
+                });
+            }
+        }
+
+        // --- PAGE RENDERING ---
+
+        function renderHomePage(isDarkMode) {
+            return `
+                <div class="flex flex-col items-center justify-center min-h-[70vh] text-center p-4">
+                    <div class="max-w-4xl">
+                        <h1 class="text-6xl font-extrabold text-emerald-700 dark:text-emerald-400 mb-6 tracking-tight">
+                            Connect. Communicate. Thrive.
+                        </h1>
+                        <p class="text-2xl font-normal text-gray-900 dark:text-gray-300 mb-12 leading-relaxed">
+                            Your real-time gateway for translating Indian Sign Language (ISL) gestures into accurate, fluent English text and speech.
+                        </p>
+                        <button onclick="navigate('translate')" id="startTranslatingBtn" class="px-14 py-5 text-xl font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl shadow-xl transition duration-300 transform hover:scale-[1.02] active:scale-[0.98]">
+                            <i data-lucide="scan" class="w-7 h-7 inline-block mr-3"></i> Start Translating Now
+                        </button>
+                        
+                        <div class="mt-16 grid grid-cols-1 md:grid-cols-3 gap-8 text-left">
+                            <div class="p-6 rounded-xl ${isDarkMode ? 'bg-gray-800 shadow-lg border border-gray-700' : 'bg-white shadow-2xl border border-gray-200'}">
+                                <i data-lucide="fingerprint" class="w-8 h-8 text-indigo-600 mb-3"></i>
+                                <h3 class="font-bold text-lg mb-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}">Real-Time Precision</h3>
+                                <p class="text-sm text-gray-700 dark:text-gray-400">High-accuracy vision processing captures hands, face, and critical body language instantly.</p>
+                            </div>
+                            <div class="p-6 rounded-xl ${isDarkMode ? 'bg-gray-800 shadow-lg border border-gray-700' : 'bg-white shadow-2xl border border-gray-200'}">
+                                <i data-lucide="volume-2" class="w-8 h-8 text-emerald-600 mb-3"></i>
+                                <h3 class="font-bold text-lg mb-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}">Fluent Output</h3>
+                                <p class="text-sm text-gray-700 dark:text-gray-400">AI rephrasing ensures raw translations are converted into clear, natural English sentences.</p>
+                            </div>
+                            <div class="p-6 rounded-xl ${isDarkMode ? 'bg-gray-800 shadow-lg border border-gray-700' : 'bg-white shadow-2xl border border-gray-200'}">
+                                <i data-lucide="graduation-cap" class="w-8 h-8 text-indigo-600 mb-3"></i>
+                                <h3 class="font-bold text-lg mb-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}">Learn & Practice</h3>
+                                <p class="text-sm text-gray-700 dark:text-gray-400">Interactive activities like Sign of the Day and the Recognition Game enhance learning.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderTranslatePage(isDarkMode) {
+             const camClasses = state.isFullScreen
+                ? 'fixed inset-0 w-full h-full z-40'
+                : 'w-full h-72 md:h-96';
+             const buttonColor = state.rephraseLoading ? 'bg-gray-500' : 'bg-indigo-600 hover:bg-indigo-700';
+
+            // Apply focus border class if onboarding is active
+            const cameraFocusClass = (state.showOnboarding && onboardingSteps[state.onboardingStep - 1]?.focusElementId === 'cameraCard') ? 'onboarding-focus' : '';
+            const outputFocusClass = (state.showOnboarding && onboardingSteps[state.onboardingStep - 1]?.focusElementId === 'translationOutputCard') ? 'onboarding-focus' : '';
+            const outputTextColor = { 'sm': 'text-sm', 'md': 'text-base', 'lg': 'text-lg' }[state.settings.fontSize];
+
+            return `
+                <main class="grid grid-cols-1 lg:grid-cols-2 gap-8 mt-6">
+                    <!-- 1. CAMERA FEED AREA -->
+                    <div>
+                        <div id="cameraCard" class="relative rounded-2xl shadow-2xl overflow-hidden ${isDarkMode ? 'bg-gray-800' : 'bg-gray-200'} transition-all duration-300 ${camClasses} ${cameraFocusClass}">
+                            <video id="videoFeed" class="hidden w-full h-full object-cover transform scale-x-[-1]" autoplay playsinline></video>
+
+                            <div id="cameraPlaceholder" class="flex flex-col items-center justify-center w-full h-full text-gray-500 dark:text-gray-400">
+                                <i data-lucide="video-off" class="w-12 h-12 mb-3"></i>
+                                <p class="text-lg font-semibold">Camera is Off</p>
+                                <p class="text-sm">Press START to begin translation.</p>
+                            </div>
+
+                            <div id="camControls" class="absolute top-4 right-4 z-20 space-x-2">
+                                <!-- Fullscreen Toggle Button -->
+                                <button id="fullscreenToggle" class="p-2 bg-black bg-opacity-30 rounded-full text-white hover:bg-opacity-50 transition duration-150" title="Toggle Fullscreen">
+                                    <span id="fullscreenIcon"><i data-lucide="${state.isFullScreen ? 'minimize-2' : 'maximize-2'}" class="w-5 h-5"></i></span>
+                                </button>
+                            </div>
+
+                            <!-- Instructions and Frame Guide is handled by the ::before pseudo-element in CSS -->
+                            <div id="camInstructions" class="absolute bottom-0 left-0 right-0 p-3 bg-black bg-opacity-40 text-center text-sm hidden z-20 text-white">
+                                <i data-lucide="check-circle" class="w-4 h-4 inline-block mr-1"></i> Keep hands and face within the dotted frame for best results.
+                            </div>
+                        </div>
+
+                        <!-- Camera Controls below the window -->
+                        <div class="mt-6">
+                            <button id="startStopBtn" class="w-full px-6 py-4 rounded-xl font-bold text-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-xl transition duration-150 transform hover:scale-[1.01] active:scale-[0.99]">
+                                <span id="btnText">${state.isCameraOn ? 'STOP Translation' : 'START Translation'}</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- 2. TRANSLATION OUTPUT AREA -->
+                    <div id="translationOutputCard" class="flex flex-col h-[30rem] lg:h-auto ${outputFocusClass}">
+                        <h2 class="text-xl font-semibold mb-3 ${isDarkMode ? 'text-gray-200' : 'text-gray-900'} flex items-center">
+                            <i data-lucide="message-square" class="w-5 h-5 mr-2 text-emerald-600 dark:text-emerald-400"></i> Translated Output
+                        </h2>
+
+                        <!-- Output Display -->
+                        <div class="relative flex-grow ${isDarkMode ? 'bg-gray-800' : 'bg-white'} rounded-2xl shadow-xl border border-gray-200 dark:border-gray-700 overflow-hidden">
+                            <div id="translationOutput" class="p-4 h-full overflow-y-auto leading-relaxed whitespace-pre-wrap ${outputTextColor} ${isDarkMode ? 'text-gray-200' : 'text-gray-900'}">
+                                ${state.translatedText.replace(/\*sign not recognized\*/g, '<span class="text-red-500 font-semibold">*sign not recognized*</span>')}
+                            </div>
+                            <div id="typingIndicator" class="absolute bottom-4 left-4 flex space-x-1 text-emerald-500 ${state.isTyping ? '' : 'hidden'}">
+                                <span class="typing-dot w-2 h-2 rounded-full bg-current"></span>
+                                <span class="typing-dot w-2 h-2 rounded-full bg-current"></span>
+                                <span class="typing-dot w-2 h-2 rounded-full bg-current"></span>
+                            </div>
+                        </div>
+
+                        <!-- Output Controls -->
+                        <div class="mt-4 flex flex-wrap gap-3">
+                            <button id="rephraseBtn" onclick="rephraseTranslation()" ${state.rephraseLoading ? 'disabled' : ''} class="flex-1 px-4 py-2 rounded-xl font-semibold text-white transition duration-150 ${buttonColor} disabled:opacity-50" title="Rephrase using AI">
+                                ${state.rephraseLoading ? '<i data-lucide="loader-2" class="w-5 h-5 inline-block mr-1 animate-spin"></i> Rephrasing...' : '<i data-lucide="sparkles" class="w-5 h-5 inline-block mr-1"></i> Rephrase for Clarity ✨'}
+                            </button>
+                            <button id="speakBtn" onclick="speakText()" class="flex-1 px-4 py-2 rounded-xl font-semibold bg-emerald-500 hover:bg-emerald-600 text-white transition duration-150 disabled:opacity-50" title="Read Text Aloud">
+                                <i data-lucide="volume-2" class="w-5 h-5 inline-block mr-1"></i> Speak
+                            </button>
+                            <button id="copyBtn" class="flex-1 px-4 py-2 rounded-xl font-semibold ${isDarkMode ? 'bg-gray-700 text-gray-200 hover:bg-gray-600' : 'bg-gray-200 text-gray-800 hover:bg-gray-300'} transition duration-150" title="Copy Text">
+                                <i data-lucide="clipboard" class="w-5 h-5 inline-block mr-1"></i> Copy
+                            </button>
+                            <button id="saveBtn" onclick="saveTranslation()" class="flex-1 px-4 py-2 rounded-xl font-semibold ${isDarkMode ? 'bg-gray-700 text-gray-200 hover:bg-gray-600' : 'bg-gray-200 text-gray-800 hover:bg-gray-300'} transition duration-150" title="Save Translation to History">
+                                <i data-lucide="save" class="w-5 h-5 inline-block mr-1"></i> Save
+                            </button>
+                            <button id="clearBtn" class="flex-1 px-4 py-2 rounded-xl font-semibold bg-red-500 hover:bg-red-600 text-white transition duration-150" title="Clear Translation Area">
+                                <i data-lucide="trash" class="w-5 h-5 inline-block mr-1"></i> Clear
+                            </button>
+                        </div>
+                    </div>
+                </main>
+            `;
+        }
+
+        function renderSignOfTheDayPage(isDarkMode) {
+            const cardBg = isDarkMode ? 'bg-gray-800 shadow-xl border border-gray-700' : 'bg-white shadow-2xl border border-gray-200';
+            const textClass = isDarkMode ? 'text-gray-300' : 'text-gray-800';
+            const titleClass = isDarkMode ? 'text-white' : 'text-gray-900';
+
+            // Simulated Sign of the Day Data (This data is fixed)
+            const sign = {
+                word: "FAMILY",
+                description: "The sign for 'Family' involves forming an 'F' handshape with both hands, touching the pinkies together, then rotating the hands in a circle to represent the family coming together.",
+                imagePlaceholder: "https://placehold.co/400x300/10b981/ffffff?text=ISL+Sign+for+FAMILY",
+                exampleSentence: "My **family** is planning a trip next month."
+            };
+            const buttonColor = state.scenarioLoading ? 'bg-gray-500' : 'bg-indigo-600 hover:bg-indigo-700';
+            
+            return `
+                <div class="flex flex-col items-center min-h-[70vh] p-4 pt-12">
+                    <h1 class="text-4xl font-extrabold ${titleClass} mb-10 flex items-center">
+                        <i data-lucide="calendar" class="w-8 h-8 mr-3 text-emerald-600 dark:text-emerald-400"></i> Sign of the Day
+                    </h1>
+                    
+                    <div class="w-full max-w-4xl p-8 rounded-2xl ${cardBg} transition-all duration-300 transform hover:scale-[1.01]">
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-10 items-center">
+                            
+                            <!-- Sign Visualization -->
+                            <div class="rounded-xl overflow-hidden border-4 border-emerald-400 shadow-lg">
+                                <img src="${sign.imagePlaceholder}" alt="ISL Sign for ${sign.word}" class="w-full h-auto object-cover">
+                            </div>
+
+                            <!-- Description -->
+                            <div>
+                                <h2 class="text-5xl font-bold text-emerald-600 dark:text-emerald-400 mb-4">${sign.word}</h2>
+                                <p class="text-xl font-semibold ${titleClass} mb-4">How to Sign It:</p>
+                                <p class="text-base ${textClass} leading-relaxed mb-6">${sign.description}</p>
+                                
+                                <h3 class="font-bold text-lg ${titleClass} mb-2">Example Use:</h3>
+                                <p class="p-3 italic rounded-lg ${isDarkMode ? 'bg-gray-700' : 'bg-gray-100'} ${textClass} text-sm">${sign.exampleSentence.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')}</p>
+                            </div>
+                        </div>
+
+                        <!-- LLM Scenario Generation Section -->
+                        <div class="mt-10 pt-6 border-t dark:border-gray-700">
+                            <h3 class="text-2xl font-bold ${titleClass} mb-4 flex items-center">
+                                Practice Scenarios 
+                            </h3>
+                            
+                            <button id="generateScenariosBtn" onclick="generateScenarios('${sign.word}')" ${state.scenarioLoading ? 'disabled' : ''} class="px-6 py-3 font-semibold text-white rounded-xl transition duration-150 ${buttonColor} disabled:opacity-50 shadow-md mb-4">
+                                ${state.scenarioLoading ? '<i data-lucide="loader-2" class="w-5 h-5 inline-block mr-2 animate-spin"></i> Generating...' : `<i data-lucide="sparkles" class="w-5 h-5 inline-block mr-2"></i> Generate 2 Practice Scenarios ✨`}
+                            </button>
+
+                            <div id="scenariosOutput" class="space-y-3">
+                                ${state.scenarios.length > 0 ? state.scenarios.map((s, index) => `
+                                    <div class="p-4 rounded-xl ${isDarkMode ? 'bg-gray-700' : 'bg-gray-100'} text-sm ${textClass} shadow-inner">
+                                        <span class="font-bold text-emerald-500 mr-2">Scenario ${index + 1}:</span> ${s}
+                                    </div>
+                                `).join('') : (state.scenarioLoading ? '' : `<p class="text-sm italic ${textClass} opacity-75">Click the button to get contextual conversational examples.</p>`)}
+                            </div>
+                        </div>
+
+                    </div>
+                    
+                </div>
+            `;
+        }
+
+        function renderSignGamePage(isDarkMode) {
+            const cardBg = isDarkMode ? 'bg-gray-800 shadow-xl border border-gray-700' : 'bg-white shadow-2xl border border-gray-200';
+            const textClass = isDarkMode ? 'text-gray-300' : 'text-gray-800';
+            const titleClass = isDarkMode ? 'text-white' : 'text-gray-900';
+
+            return `
+                <div class="flex flex-col items-center min-h-[70vh] p-4 pt-12">
+                    <h1 class="text-4xl font-extrabold ${titleClass} mb-10 flex items-center">
+                        <i data-lucide="gamepad" class="w-8 h-8 mr-3 text-emerald-600 dark:text-emerald-400"></i> Sign Recognition Game
+                    </h1>
+                    
+                    <div class="w-full max-w-xl p-8 rounded-2xl ${cardBg} text-center">
+                        <h2 class="text-3xl font-bold text-emerald-600 dark:text-emerald-400 mb-6">
+                            Ready to Test Your Skills?
+                        </h2>
+                        
+                        <div class="p-6 rounded-xl border-2 border-dashed border-indigo-400 dark:border-indigo-600 mb-8">
+                            <p class="text-2xl font-semibold ${titleClass} mb-4">Target Word:</p>
+                            <div class="text-6xl font-extrabold text-indigo-500 animate-pulse">
+                                HOUSE
+                            </div>
+                            <p class="text-sm ${textClass} mt-4">Sign "HOUSE" into the camera to score points!</p>
+                        </div>
+
+                        <div class="mb-8">
+                            <p class="text-lg ${textClass} mb-2">Current Score: <span class="font-bold text-emerald-500">420</span></p>
+                            <p class="text-lg ${textClass}">High Score: <span class="font-bold">850</span></p>
+                        </div>
+
+                        <button class="px-8 py-3 font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl transition duration-150 shadow-lg">
+                            <i data-lucide="play" class="w-5 h-5 inline-block mr-2"></i> Start New Game
+                        </button>
+
+                        <p class="text-sm ${textClass} mt-6 opacity-75">
+                            *This game is currently simulated. Future versions will use the live camera feed for recognition.*
+                        </p>
+                    </div>
+                </div>
+            `;
+        }
+
+
+        function renderCurrentPage(isDarkMode) {
+            switch(state.currentPage) {
+                case 'translate':
+                    return renderTranslatePage(isDarkMode);
+                case 'signOfTheDay':
+                    return renderSignOfTheDayPage(isDarkMode);
+                case 'signGame':
+                    return renderSignGamePage(isDarkMode);
+                case 'home':
+                default:
+                    return renderHomePage(isDarkMode);
+            }
+        }
+
+
+        // --- MAIN RENDER FUNCTION ---
+        function renderApp() {
+            const isDarkMode = state.settings.theme === 'dark';
+            document.documentElement.className = isDarkMode ? 'dark bg-gray-900' : 'light bg-gray-50';
+
+            // Remove focus class from all elements before re-rendering
+            document.querySelectorAll('.onboarding-focus').forEach(el => el.classList.remove('onboarding-focus'));
+
+            // Global Content Container
+            const appContent = document.getElementById('appContent');
+            appContent.innerHTML = renderCurrentPage(isDarkMode);
+
+            // Re-map elements that might be re-rendered (only on translate page)
+            if (state.currentPage === 'translate') {
+                elements.videoFeed = document.getElementById('videoFeed');
+                elements.cameraPlaceholder = document.getElementById('cameraPlaceholder');
+                elements.cameraCard = document.getElementById('cameraCard');
+                elements.startStopBtn = document.getElementById('startStopBtn');
+                elements.btnText = document.getElementById('btnText');
+                elements.fullscreenToggle = document.getElementById('fullscreenToggle');
+                elements.fullscreenIcon = document.getElementById('fullscreenIcon');
+                elements.camInstructions = document.getElementById('camInstructions');
+                elements.translationOutput = document.getElementById('translationOutput');
+                elements.translationOutputCard = document.getElementById('translationOutputCard');
+                elements.typingIndicator = document.getElementById('typingIndicator');
+                elements.clearBtn = document.getElementById('clearBtn');
+                elements.saveBtn = document.getElementById('saveBtn');
+                elements.copyBtn = document.getElementById('copyBtn');
+                elements.speakBtn = document.getElementById('speakBtn');
+
+                 // Update camera state references
+                if (elements.videoFeed && state.isCameraOn && elements.videoFeed.srcObject === null) {
+                    // Re-attach listeners/stream if camera was on before navigation
+                    startCamera(); 
+                }
+                
+                // Update Start/Stop Button Text
+                if (elements.btnText) {
+                    elements.btnText.textContent = state.isCameraOn ? 'STOP Translation' : 'START Translation';
+                }
+
+                // Attach Translate Page listeners
+                if (elements.startStopBtn) elements.startStopBtn.onclick = () => state.isCameraOn ? stopCamera() : startCamera();
+                if (elements.clearBtn) elements.clearBtn.onclick = () => { state.translatedText = ""; renderApp(); alertMessage('info', 'Translation area cleared.'); };
+                if (elements.copyBtn) elements.copyBtn.onclick = () => {
+                    if (state.translatedText.trim() === "") {
+                        alertMessage('warning', 'Nothing to copy!');
+                        return;
+                    }
+                    const textarea = document.createElement('textarea');
+                    textarea.value = state.translatedText;
+                    document.body.appendChild(textarea);
+                    textarea.select();
+                    try {
+                        document.execCommand('copy');
+                        alertMessage('success', 'Text copied to clipboard!');
+                    } catch (err) {
+                        alertMessage('error', 'Failed to copy text.');
+                    }
+                    document.body.removeChild(textarea);
+                };
+                // Speak, Save, Rephrase buttons already have inline handlers
+                if (elements.fullscreenToggle) elements.fullscreenToggle.onclick = toggleFullscreen;
+            } else if (state.currentPage === 'home') {
+                 // Attach listener for the main "Start Translating Now" button
+                const startBtn = document.getElementById('startTranslatingBtn');
+                if (startBtn) startBtn.onclick = () => navigate('translate');
+            }
+
+
+            // Global UI updates
+            elements.navLinks.forEach(link => {
+                const page = link.dataset.page;
+                link.classList.toggle('bg-emerald-600', state.currentPage === page);
+                link.classList.toggle('text-white', state.currentPage === page);
+                link.classList.toggle('text-gray-900', state.currentPage !== page && !isDarkMode);
+                link.classList.toggle('dark:text-gray-300', state.currentPage !== page && isDarkMode);
+                link.classList.toggle('hover:bg-emerald-500', state.currentPage !== page);
+            });
+            
+            // Re-render components that live outside the main content area
+            renderOnboardingModal();
+            renderSettingsModal();
+            renderHistoryModal();
+
+            // Re-create lucide icons for newly rendered content
+            lucide.createIcons();
+        }
+
+        // --- SETUP EVENT LISTENERS & INITIAL CALLS ---
+        function setupEventListeners() {
+            // Global Toggles
+            elements.settingsBtn.onclick = () => { state.showSettingsModal = true; renderApp(); };
+            elements.historyBtn.onclick = () => { state.showHistoryModal = true; renderApp(); };
+
+            // Navigation Clicks
+            elements.navLinks.forEach(link => {
+                link.onclick = (e) => {
+                    e.preventDefault();
+                    // Close activities dropdown if open
+                    elements.activitiesDropdown.classList.add('hidden'); 
+                    navigate(link.dataset.page);
+                };
+            });
+            
+             // Dropdown Toggles (Activities)
+            elements.activitiesDropdownToggle.onclick = (e) => {
+                e.stopPropagation(); // Prevent the document click listener from immediately closing it
+                elements.activitiesDropdown.classList.toggle('hidden');
+            };
+            // Close dropdown when clicking outside (simple method)
+            document.addEventListener('click', (e) => {
+                if (!elements.activitiesDropdownToggle.contains(e.target) && !elements.activitiesDropdown.contains(e.target)) {
+                    elements.activitiesDropdown.classList.add('hidden');
+                }
+            });
+            
+            // Auth Button Handlers
+            document.getElementById('signInBtn').onclick = handleSignIn;
+            document.getElementById('signUpBtn').onclick = handleSignUp;
+
+        }
+
+        // --- DOM CONTENT LOADED ---
+        document.addEventListener('DOMContentLoaded', () => {
+            // Map global elements
+            elements.appContainer = document.getElementById('appContainer');
+            elements.navBar = document.getElementById('navBar');
+            elements.navLinks = document.querySelectorAll('.nav-link');
+            elements.settingsBtn = document.getElementById('settingsBtn');
+            elements.historyBtn = document.getElementById('historyBtn');
+            elements.activitiesDropdownToggle = document.getElementById('activitiesDropdownToggle');
+            elements.activitiesDropdown = document.getElementById('activitiesDropdown');
+
+            elements.onboardingContainer = document.getElementById('onboardingContainer');
+            elements.settingsContainer = document.getElementById('settingsContainer');
+            elements.historyContainer = document.getElementById('historyContainer');
+            elements.alertBox = document.getElementById('alertBox');
+            
+            // Initial application of the dark mode class if needed, before full render
+            document.documentElement.className = state.settings.theme === 'dark' ? 'dark bg-gray-900' : 'light bg-gray-50';
+
+            setupEventListeners();
+            initializeFirebase(); // Start the whole process
+        });
+
+    </script>
+
+    <style>
+        /* Custom CSS for the "typing" animation */
+        @keyframes dot-blink {
+            0%, 80%, 100% { opacity: 0; }
+            40% { opacity: 1; }
+        }
+
+        .typing-dot:nth-child(1) { animation: dot-blink 1.5s infinite; }
+        .typing-dot:nth-child(2) { animation: dot-blink 1.5s infinite 0.2s; }
+        .typing-dot:nth-child(3) { animation: dot-blink 1.5s infinite 0.4s; }
+
+        /* Custom style for the dotted frame guide */
+        #videoFeed {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        /* Dotted border for the camera frame */
+        #cameraCard::before {
+            content: '';
+            position: absolute;
+            top: 10%;
+            left: 10%;
+            width: 80%;
+            height: 80%;
+            border: 3px dashed rgba(255, 255, 255, 0.9);
+            border-radius: 1.5rem; /* Matches the parent corner radius */
+            z-index: 10;
+            pointer-events: none; /* Allows clicks to pass through */
+            transition: all 0.3s ease-in-out;
+        }
+
+        /* --- ONBOARDING STYLES --- */
+        
+        /* The highlight z-index is 100, same as the modal dialog. Added transition for smooth movement. */
+        .onboarding-focus {
+            z-index: 100 !important;
+            border: 4px solid #4ade80 !important; /* Tailwind emerald-400 */
+            border-radius: 1.5rem !important; /* Ensure rounded corners are consistent */
+            position: relative;
+            transition: all 0.5s ease-in-out; /* Smoother border transition */
+        }
+
+        /* Common style for the arrow container */
+        #onboarding-modal::before {
+            content: '';
+            position: absolute;
+            width: 0;
+            height: 0;
+            border-style: solid;
+            border-color: transparent;
+            z-index: 101; /* Above the modal content */
+            transition: all 0.5s ease-in-out;
+            
+            /* Custom property to use for dynamic background color */
+            border-right-color: var(--arrow-bg-color);
+            border-left-color: var(--arrow-bg-color);
+            border-top-color: var(--arrow-bg-color);
+            border-bottom-color: var(--arrow-bg-color);
+        }
+        
+        /* Arrow Pointing Left (Modal to the right of the element) */
+        .arrow-left::before {
+            border-width: 15px 15px 15px 0;
+            border-right-color: var(--arrow-bg-color); 
+            left: -15px; /* Outside the box */
+            top: 25px; /* Vertical position */
+        }
+        
+        /* Arrow Pointing Right (Modal to the left of the element) */
+        .arrow-right::before {
+            border-width: 15px 0 15px 15px;
+            border-left-color: var(--arrow-bg-color);
+            right: -15px;
+            top: 25px;
+        }
+
+        /* Arrow Pointing Down (Modal above the element) */
+        .arrow-bottom::before {
+            border-width: 0 15px 15px 15px;
+            border-bottom-color: var(--arrow-bg-color);
+            bottom: -15px;
+            left: 50%;
+            transform: translateX(-50%);
+        }
+
+        /* Arrow Pointing Up (Modal below the element) */
+        .arrow-top::before {
+            border-width: 15px 15px 0 15px;
+            border-top-color: var(--arrow-bg-color);
+            top: -15px;
+            left: 50%;
+            transform: translateX(-50%);
+        }
+
+        /* No arrow for centered mobile view or forced positioning */
+        .no-arrow::before {
+            content: none !important;
+        }
+        
+        /* Ensure the modal container itself respects the transition */
+        #onboarding-dialog {
+             transition: all 0.5s ease-in-out;
+        }
+
+    </style>
+</head>
+
+<body class="font-sans min-h-screen transition-colors duration-300">
+    <!-- Theme setup in JS, default is light -->
+
+    <div id="onboardingContainer"></div>
+    <div id="settingsContainer"></div>
+    <div id="historyContainer"></div>
+
+    <div id="appContainer" class="max-w-7xl mx-auto p-4 pt-28 md:p-8">
+        <!-- HEADER / Title & Global Controls - Fixed Position -->
+        <header id="navBar" class="fixed top-0 left-0 right-0 z-[200] px-4 md:px-8 py-4 bg-white dark:bg-gray-900 shadow-xl flex flex-col md:flex-row justify-between items-center transition-all duration-300 border-b dark:border-gray-800">
+            <hgroup class="flex items-center mb-4 md:mb-0">
+                <i data-lucide="scan-face" class="w-8 h-8 mr-3 text-indigo-600 dark:text-indigo-400"></i>
+                <h1 class="text-3xl font-extrabold text-emerald-700 dark:text-emerald-400">
+                    Sanyog
+                </h1>
+                <p class="hidden sm:block ml-4 text-sm font-medium text-gray-500 dark:text-gray-400 border-l pl-4 dark:border-gray-700">
+                    Communicate. Connect. Thrive.
+                </p>
+            </hgroup>
+
+            <nav class="flex items-center space-x-4 relative">
+                <!-- Navigation Links -->
+                <a href="#" data-page="home" class="nav-link px-4 py-2 rounded-lg font-semibold transition duration-150" aria-label="Go to Home Page">Home</a>
+                <a href="#" data-page="translate" class="nav-link px-4 py-2 rounded-lg font-semibold transition duration-150" aria-label="Go to Translator">Translate</a>
+                
+                <!-- Activities Dropdown -->
+                <div class="relative">
+                    <button id="activitiesDropdownToggle" class="nav-link px-4 py-2 rounded-lg font-semibold transition duration-150 flex items-center" data-page="activities">
+                        Activities <i data-lucide="chevron-down" class="w-4 h-4 ml-1"></i>
+                    </button>
+                    <div id="activitiesDropdown" class="absolute right-0 mt-2 w-48 bg-white dark:bg-gray-800 rounded-xl shadow-2xl z-[210] hidden border dark:border-gray-700 overflow-hidden">
+                        <a href="#" data-page="signOfTheDay" class="nav-link block px-4 py-2 text-sm text-gray-800 dark:text-gray-300 hover:bg-emerald-500 hover:text-white transition duration-150">
+                            <i data-lucide="calendar" class="w-4 h-4 inline-block mr-2"></i> Sign of the Day
+                        </a>
+                        <a href="#" data-page="signGame" class="nav-link block px-4 py-2 text-sm text-gray-800 dark:text-gray-300 hover:bg-emerald-500 hover:text-white transition duration-150">
+                            <i data-lucide="gamepad" class="w-4 h-4 inline-block mr-2"></i> Sign Recognition Game
+                        </a>
+                    </div>
+                </div>
+
+                <!-- Auth and Global Controls -->
+                <div class="flex space-x-2 pl-4 border-l dark:border-gray-700 items-center">
+                    
+                    <!-- Auth Buttons (Placeholders for future implementation) -->
+                    <button id="signUpBtn" class="px-3 py-1.5 rounded-lg font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition duration-150 text-sm shadow-md">Sign Up</button>
+                    <button id="signInBtn" class="px-3 py-1.5 rounded-lg font-semibold text-indigo-600 bg-indigo-100 hover:bg-indigo-200 transition duration-150 text-sm shadow-sm">Sign In</button>
+                    
+                    <button id="historyBtn" class="p-2 rounded-full text-gray-800 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition duration-150" title="View Saved History">
+                        <i data-lucide="book-open-text" class="w-6 h-6"></i>
+                    </button>
+                    <button id="settingsBtn" class="p-2 rounded-full text-gray-800 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition duration-150" title="Settings">
+                        <i data-lucide="settings" class="w-6 h-6"></i>
+                    </button>
+                </div>
+            </nav>
+        </header>
+
+        <div id="alertBox" class="fixed" style="top: 9rem; right: 2rem; transition: all 0.3s ease-in-out; opacity: 0; z-index: 400;"></div>
+
+        <div id="appContent" class="min-h-[70vh]">
+            <!-- Rendered content goes here -->
+        </div>
+    </div>
+
+    <script>
+        // Use Lucide to render icons initially
+        lucide.createIcons();
+    </script>
+</body>
+</html>
